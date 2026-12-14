@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>KevinLee의 IoT 허브 | 스마트 디지털 시계 제어 대시보드</title>
+  <link rel="stylesheet" href="css/style.css" />
+</head>
+<body>
+  <div class="app-container">
+    <!-- 상단 헤더 -->
+    <header class="top-header">
+      <div class="brand">
+        <span class="badge-dot" id="connDot"></span>
+        <h1>KevinLee의 IoT 허브</h1>
+      </div>
+      <div class="connection-panel">
+        <label for="espIpInput" class="sr-only">ESP8266 IP 주소</label>
+        <input type="text" id="espIpInput" placeholder="예: 192.168.0.105" value="192.168.0.105" />
+        <button id="connectBtn" class="btn btn-primary">기기 연결</button>
+        <button id="demoModeBtn" class="btn btn-secondary" title="실물 기기 없이 화면 동작을 미리 테스트합니다">시뮬레이션 모드</button>
+      </div>
+    </header>
+
+    <!-- 연결 상태 배너 -->
+    <div id="statusBanner" class="status-banner demo">
+      <span id="statusText">시뮬레이션 모드 실행 중 — 실제 ESP8266 기기를 제어하려면 상단에 시리얼 모니터의 로컬 IP를 입력하고 [기기 연결]을 누르세요.</span>
+      <span class="wifi-tag">Wi-Fi: <strong>403CLASS</strong></span>
+    </div>
+
+    <!-- 알람 울림 경고 배너 (평소 숨김) -->
+    <div id="alarmAlertBanner" class="alarm-alert hidden">
+      <div class="alarm-alert-info">
+        <strong>⏰ 알람이 울리고 있습니다!</strong>
+        <span>설정된 기상/알림 시각에 도달했습니다.</span>
+      </div>
+      <button id="stopAlarmBtn" class="btn btn-danger">알람 즉시 중지</button>
+    </div>
+
+    <!-- 메인 대시보드 그리드 -->
+    <main class="dashboard-grid">
+      <!-- 카드 1: 실시간 디지털 시계 -->
+      <section class="card clock-card">
+        <div class="card-header">
+          <h2>실시간 표준시 (KST)</h2>
+          <span class="pill" id="formatBadge">24시간제</span>
+        </div>
+        <div class="digital-clock-display">
+          <div class="ampm" id="ampmLabel">AM</div>
+          <div class="time-digits" id="clockTime">12:00:00</div>
+        </div>
+        <div class="clock-subinfo" id="clockDate">2026년 12월 14일 월요일 · NTP 동기화 완료</div>
+        <div class="control-row">
+          <button id="toggle24Btn" class="btn btn-outline">12시간 / 24시간 전환</button>
+          <button id="toggleDisplayModeBtn" class="btn btn-outline">표시 모드: 시계 + 온·습도 순환</button>
+        </div>
+      </section>
+
+      <!-- 카드 2: 실내 환경 센서 (DHT11) -->
+      <section class="card sensor-card">
+        <div class="card-header">
+          <h2>실내 환경 모니터링 (DHT11)</h2>
+          <span class="pill pill-live">LIVE</span>
+        </div>
+        <div class="sensor-metrics">
+          <div class="metric-box">
+            <span class="metric-label">현재 실내 온도</span>
+            <div class="metric-value"><span id="tempValue">24.2</span><small>°C</small></div>
+            <span class="metric-status" id="tempComment">쾌적한 실내 온도</span>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">현재 상대 습도</span>
+            <div class="metric-value"><span id="humValue">46.0</span><small>%</small></div>
+            <span class="metric-status" id="humComment">적정 습도 유지 중</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 카드 3: 스마트 알람 및 부저 제어 -->
+      <section class="card alarm-card">
+        <div class="card-header">
+          <h2>스마트 알람 및 부저 제어</h2>
+          <label class="switch">
+            <input type="checkbox" id="alarmToggle" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="alarm-current">
+          <span>설정된 알람 시각</span>
+          <strong id="alarmDisplay">07:00</strong>
+        </div>
+
+        <div class="alarm-form">
+          <div class="input-group">
+            <label for="alarmHour">시 (0~23)</label>
+            <input type="number" id="alarmHour" min="0" max="23" value="7" />
+          </div>
+          <span class="time-sep">:</span>
+          <div class="input-group">
+            <label for="alarmMinute">분 (0~59)</label>
+            <input type="number" id="alarmMinute" min="0" max="59" value="0" />
+          </div>
+          <button id="saveAlarmBtn" class="btn btn-primary">알람 저장</button>
+        </div>
+
+        <div class="control-row">
+          <button id="testBuzzerBtn" class="btn btn-outline">🔊 부저 테스트 (삐-삐-)</button>
+        </div>
+      </section>
+
+      <!-- 카드 4: 웹 화면 내 사용 설명 도움말 (필수 요구사항) -->
+      <section class="card help-card">
+        <div class="card-header">
+          <h2>📘 사용 설명 도움말 (Quick Guide)</h2>
+          <span class="pill">사용자 매뉴얼</span>
+        </div>
+        <div class="help-content">
+          <div class="help-item">
+            <h3>1. Wi-Fi 및 기기 연결 방법</h3>
+            <p>
+              NodeMCU ESP8266 시계에 전원을 연결하면 지정된 공유기(<strong>SSID: 403CLASS</strong>, <strong>PW: 403CLASS</strong>)에 자동 접속하며,
+              시계 화면에 IP 끝자리가 2초간 표시됩니다. PC 또는 스마트폰을 동일한 <strong>403CLASS</strong> Wi-Fi에 연결한 뒤,
+              화면 상단 입력창에 시계의 전체 IP 주소를 입력하고 <strong>[기기 연결]</strong> 버튼을 누르세요.
+            </p>
+          </div>
+          <div class="help-item">
+            <h3>2. 알람 설정 및 해제 방법</h3>
+            <p>
+              <strong>[스마트 알람 및 부저 제어]</strong> 카드에서 원하는 시(0~23)와 분(0~59)을 입력한 후 <strong>[알람 저장]</strong>을 누르고,
+              우측 상단 스위치를 켜면(초록색) 알람이 활성화됩니다. 알람이 울릴 때는 웹 화면 상단의 <strong>[알람 즉시 중지]</strong> 버튼이나
+              시계 본체의 물리 택트 버튼을 눌러 해제할 수 있습니다.
+            </p>
+          </div>
+          <div class="help-item">
+            <h3>3. 디스플레이 모드 및 온·습도 확인</h3>
+            <p>
+              <strong>[12시간 / 24시간 전환]</strong> 버튼으로 시간 표기 방식을 바꿀 수 있으며,
+              <strong>[표시 모드]</strong> 버튼을 통해 본체 7-Segment 화면에 <em>시계만 고정 표시</em>할지,
+              <em>시계 → 온도(°C) → 습도(H)를 순환 표시</em>할지 선택할 수 있습니다.
+            </p>
+          </div>
+          <div class="help-item">
+            <h3>4. 시뮬레이션 모드 안내</h3>
+            <p>
+              실물 하드웨어가 연결되지 않은 환경에서도 상단의 <strong>[시뮬레이션 모드]</strong>를 활성화하면
+              알람 작동, 부저 알림음(브라우저 오디오), 시간 포맷 전환 등 모든 대시보드 기능을 즉시 테스트할 수 있습니다.
+            </p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <p>2026 C언어활용 기말 프로젝트 · NodeMCU ESP8266 IoT Smart Clock · Developed by KevinLee</p>
+    </footer>
+  </div>
+
+  <script src="js/app.js"></script>
+</body>
+</html>
