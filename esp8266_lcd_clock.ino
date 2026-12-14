@@ -1,5 +1,5 @@
 /*
- * 프로젝트명: NodeMCU ESP8266 기반 IoT 스마트 디지털 시계
+ * 프로젝트명: NodeMCU ESP8266 기반 IoT 스마트 디지털 시계 (I2C LCD 최종판)
  * 과목명: C언어활용 (08D10130_B2) 기말 프로젝트
  * 작성자: 이승민 (KevinLee)
  * 필수 네트워크 설정: SSID = 403CLASS, Password = 403CLASS
@@ -9,7 +9,8 @@
 #include <ESP8266WebServer.h>
 #include <NTPClient.h>
 #include <WiFiUdp.h>
-#include <TM1637Display.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
 #include <DHT.h>
 
 // ==========================================
@@ -19,20 +20,19 @@ const char* WIFI_SSID = "403CLASS";
 const char* WIFI_PASS = "403CLASS";
 
 // ==========================================
-// 2. 하드웨어 핀 매핑 정의
+// 2. 하드웨어 핀 매핑 정의 (NodeMCU 기준)
 // ==========================================
-#define PIN_CLK     D1  // GPIO5: TM1637 7-Segment CLK
-#define PIN_DIO     D2  // GPIO4: TM1637 7-Segment DIO
-#define PIN_DHT     D5  // GPIO14: DHT11 온습도 센서
-#define PIN_BUZZER  D6  // GPIO12: 능동 피에조 부저
-#define PIN_BUTTON  D7  // GPIO13: 알람 해제 및 모드 전환 버튼
+// I2C LCD 핀: SDA = D2 (GPIO4), SCL = D1 (GPIO5)
+#define PIN_DHT     D5     // GPIO14: DHT11 온습도 센서
+#define PIN_BUZZER  D6     // GPIO12: 능동 피에조 부저
+#define PIN_BUTTON  D7     // GPIO13: 알람 해제 및 모드 전환 버튼
 
 #define DHTTYPE DHT11
 
 // ==========================================
 // 3. 전역 객체 및 상태 변수
 // ==========================================
-TM1637Display display(PIN_CLK, PIN_DIO);
+LiquidCrystal_I2C* lcd = nullptr;
 DHT dht(PIN_DHT, DHTTYPE);
 WiFiUDP ntpUDP;
 // 한국 표준시(KST = UTC+9 = 32400초), 60초마다 동기화
@@ -45,7 +45,7 @@ struct ClockState {
   bool alarmEnabled;
   bool alarmRinging;
   bool is24Hour;
-  int displayMode;     // 0: 시계 전용, 1: 시계/온습도 자동 순환
+  int displayMode;     // 0: 시계 전용, 1: 시계 + 온습도 표시
   float temperature;
   float humidity;
   int lastTriggeredMinute;
@@ -54,26 +54,78 @@ struct ClockState {
 ClockState state = {
   7,      // 기본 알람 07:00
   0,
-  false,  // 알람 비활성화 상태 시작
+  false,  // 알람 비활성화 시작
   false,
   true,   // 24시간 표기 기본
-  1,      // 시계/온습도 순환 모드 기본
+  1,      // 시계 + 온습도 표시 기본
   24.0,
   45.0,
   -1
 };
 
-// 비동기 타이머 변수
-unsigned long prevColonMillis = 0;
+unsigned long prevLcdMillis = 0;
 unsigned long prevSensorMillis = 0;
 unsigned long prevBuzzerMillis = 0;
 unsigned long prevButtonMillis = 0;
-bool colonVisible = true;
 bool buzzerBeepState = false;
-int cycleStep = 0; // 0~1: 시계, 2: 온도, 3: 습도
+
+// 비동기 부저 테스트 상태 변수
+int testBeepRemaining = 0;
+unsigned long prevTestBeepMillis = 0;
+
+// I2C LCD 주소 자동 감지 (0x27 또는 0x3F)
+uint8_t detectLcdAddress() {
+  uint8_t candidates[] = { 0x27, 0x3F };
+  for (uint8_t addr : candidates) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission() == 0) {
+      return addr;
+    }
+  }
+  return 0x27;
+}
+
+// LCD 화면 즉시 갱신 함수
+void renderLcdNow() {
+  if (!lcd) return;
+
+  int currentHour = timeClient.getHours();
+  int currentMin = timeClient.getMinutes();
+  int currentSec = timeClient.getSeconds();
+
+  char line1[17];
+  if (state.is24Hour) {
+    snprintf(line1, sizeof(line1), "TIME %02d:%02d:%02d %s",
+             currentHour, currentMin, currentSec,
+             state.alarmEnabled ? "AL" : "  ");
+  } else {
+    const char* ampm = (currentHour >= 12) ? "PM" : "AM";
+    int h12 = currentHour % 12;
+    if (h12 == 0) h12 = 12;
+    snprintf(line1, sizeof(line1), "%s %02d:%02d:%02d %s",
+             ampm, h12, currentMin, currentSec,
+             state.alarmEnabled ? "AL" : "  ");
+  }
+  lcd->setCursor(0, 0);
+  lcd->print(line1);
+
+  char line2[17];
+  if (state.alarmRinging) {
+    snprintf(line2, sizeof(line2), "!! ALARM RING !!");
+  } else if (state.displayMode == 1) {
+    snprintf(line2, sizeof(line2), "T:%4.1fC  H:%4.1f%%",
+             state.temperature, state.humidity);
+  } else {
+    snprintf(line2, sizeof(line2), "AL %02d:%02d [%s]  ",
+             state.alarmHour, state.alarmMinute,
+             state.alarmEnabled ? "ON" : "OFF");
+  }
+  lcd->setCursor(0, 1);
+  lcd->print(line2);
+}
 
 // ==========================================
-// 4. CORS 허용 헬퍼 및 API 핸들러
+// 4. CORS 허용 헬퍼 및 REST API 핸들러
 // ==========================================
 void sendCorsHeaders() {
   server.sendHeader("Access-Control-Allow-Origin", "*");
@@ -114,9 +166,9 @@ void handleGetStatus() {
   server.send(200, "application/json", json);
 }
 
-// 알람 설정 변경 (POST /api/alarm?hour=7&minute=30&enabled=1)
+// 알람 설정 변경 (/api/alarm?hour=7&minute=30&enabled=1)
 void handleSetAlarm() {
-  sendCorsHeaders();
+  if (server.method() == HTTP_OPTIONS) { handleOptions(); return; }
   if (server.hasArg("hour")) {
     int h = server.arg("hour").toInt();
     if (h >= 0 && h <= 23) state.alarmHour = h;
@@ -133,13 +185,14 @@ void handleSetAlarm() {
       digitalWrite(PIN_BUZZER, LOW);
     }
   }
-  state.lastTriggeredMinute = -1; // 재설정 시 같은 분에도 울릴 수 있도록 초기화
+  state.lastTriggeredMinute = -1;
+  renderLcdNow();
   handleGetStatus();
 }
 
-// 표시 모드 변경 (POST /api/mode?is24Hour=1&displayMode=1)
+// 표시 모드 변경 (/api/mode?is24Hour=1&displayMode=1)
 void handleSetMode() {
-  sendCorsHeaders();
+  if (server.method() == HTTP_OPTIONS) { handleOptions(); return; }
   if (server.hasArg("is24Hour")) {
     String h24 = server.arg("is24Hour");
     state.is24Hour = (h24 == "1" || h24 == "true");
@@ -147,24 +200,22 @@ void handleSetMode() {
   if (server.hasArg("displayMode")) {
     state.displayMode = server.arg("displayMode").toInt();
   }
+  renderLcdNow();
   handleGetStatus();
 }
 
-// 부저 테스트 및 알람 중지 (POST /api/buzzer?action=test|stop)
+// 부저 테스트 및 알람 중지 (/api/buzzer?action=test|stop)
 void handleBuzzerControl() {
-  sendCorsHeaders();
+  if (server.method() == HTTP_OPTIONS) { handleOptions(); return; }
   String action = server.arg("action");
   if (action == "test") {
-    digitalWrite(PIN_BUZZER, HIGH);
-    delay(150);
-    digitalWrite(PIN_BUZZER, LOW);
-    delay(80);
-    digitalWrite(PIN_BUZZER, HIGH);
-    delay(150);
-    digitalWrite(PIN_BUZZER, LOW);
+    testBeepRemaining = 4; // 삐-삐- 2회 비동기 출력
+    prevTestBeepMillis = 0;
   } else if (action == "stop") {
     state.alarmRinging = false;
+    testBeepRemaining = 0;
     digitalWrite(PIN_BUZZER, LOW);
+    renderLcdNow();
   }
   handleGetStatus();
 }
@@ -174,54 +225,83 @@ void handleBuzzerControl() {
 // ==========================================
 void setup() {
   Serial.begin(115200);
+  delay(400); // 전원 재인가 시 LCD 모듈 전압 안정화 대기
   Serial.println("\n[KevinLee IoT Hub] 디지털 시계 부팅 시작...");
 
   pinMode(PIN_BUZZER, OUTPUT);
   digitalWrite(PIN_BUZZER, LOW);
   pinMode(PIN_BUTTON, INPUT_PULLUP);
 
-  display.setBrightness(0x0f);
-  uint8_t initSegments[] = { 0x40, 0x40, 0x40, 0x40 }; // ---- 표시
-  display.setSegments(initSegments);
+  // I2C 버스 및 LCD 이중 초기화
+  Wire.begin(D2, D1); // SDA=D2, SCL=D1
+  Wire.setClock(100000);
+  uint8_t lcdAddr = detectLcdAddress();
+  Serial.print("감지된 LCD I2C 주소: 0x");
+  Serial.println(lcdAddr, HEX);
+
+  lcd = new LiquidCrystal_I2C(lcdAddr, 16, 2);
+  lcd->init();
+  delay(100);
+  lcd->init();
+  lcd->backlight();
+  lcd->clear();
+  lcd->setCursor(0, 0);
+  lcd->print("WiFi Connecting");
+  lcd->setCursor(0, 1);
+  lcd->print(WIFI_SSID);
 
   dht.begin();
 
-  // Wi-Fi 연결 (SSID: 403CLASS, Password: 403CLASS)
+  // Wi-Fi 연결
+  WiFi.disconnect(true);
+  delay(200);
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
+
   Serial.print("Wi-Fi 연결 중 (SSID: ");
   Serial.print(WIFI_SSID);
   Serial.print(")");
 
+  int dotCount = 0;
   while (WiFi.status() != WL_CONNECTED) {
     delay(500);
     Serial.print(".");
+    lcd->setCursor(12 + (dotCount % 4), 1);
+    lcd->print(".");
+    dotCount++;
+    if (dotCount % 4 == 0) {
+      lcd->setCursor(12, 1);
+      lcd->print("    ");
+    }
   }
 
+  String ipStr = WiFi.localIP().toString();
   Serial.println("\nWi-Fi 연결 성공!");
   Serial.print("할당된 로컬 IP 주소: ");
-  Serial.println(WiFi.localIP());
+  Serial.println(ipStr);
 
-  // IP 마지막 옥텟을 디스플레이에 2초간 표시
-  display.showNumberDec(WiFi.localIP()[3], false);
-  delay(2000);
+  lcd->clear();
+  lcd->setCursor(0, 0);
+  lcd->print("WiFi Connected!");
+  lcd->setCursor(0, 1);
+  lcd->print(ipStr);
+  delay(2500);
+  lcd->clear();
 
   // NTP 시작
   timeClient.begin();
   timeClient.update();
 
-  // 웹 서버 라우팅 등록
+  // 웹 서버 라우팅 등록 (GET/POST 모두 허용)
   server.on("/api/status", HTTP_GET, handleGetStatus);
   server.on("/api/status", HTTP_OPTIONS, handleOptions);
-  server.on("/api/alarm", HTTP_POST, handleSetAlarm);
-  server.on("/api/alarm", HTTP_OPTIONS, handleOptions);
-  server.on("/api/mode", HTTP_POST, handleSetMode);
-  server.on("/api/mode", HTTP_OPTIONS, handleOptions);
-  server.on("/api/buzzer", HTTP_POST, handleBuzzerControl);
-  server.on("/api/buzzer", HTTP_OPTIONS, handleOptions);
+  server.on("/api/alarm", HTTP_ANY, handleSetAlarm);
+  server.on("/api/mode", HTTP_ANY, handleSetMode);
+  server.on("/api/buzzer", HTTP_ANY, handleBuzzerControl);
 
   server.begin();
   Serial.println("HTTP REST API 서버가 포트 80에서 시작되었습니다.");
+  renderLcdNow();
 }
 
 // ==========================================
@@ -244,7 +324,6 @@ void loop() {
       state.temperature = t;
       state.humidity = h;
     }
-    cycleStep = (cycleStep + 1) % 4;
   }
 
   // 2) 알람 도달 여부 확인
@@ -256,12 +335,21 @@ void loop() {
     }
   }
 
-  // 3) 알람 울림 처리 (비동기 단속음)
+  // 3) 알람 울림 또는 비동기 부저 테스트 처리
   if (state.alarmRinging) {
     if (currentMillis - prevBuzzerMillis >= 300) {
       prevBuzzerMillis = currentMillis;
       buzzerBeepState = !buzzerBeepState;
       digitalWrite(PIN_BUZZER, buzzerBeepState ? HIGH : LOW);
+    }
+  } else if (testBeepRemaining > 0) {
+    if (currentMillis - prevTestBeepMillis >= 120) {
+      prevTestBeepMillis = currentMillis;
+      digitalWrite(PIN_BUZZER, (testBeepRemaining % 2 == 0) ? HIGH : LOW);
+      testBeepRemaining--;
+      if (testBeepRemaining == 0) {
+        digitalWrite(PIN_BUZZER, LOW);
+      }
     }
   }
 
@@ -269,54 +357,20 @@ void loop() {
   if (digitalRead(PIN_BUTTON) == LOW && (currentMillis - prevButtonMillis >= 250)) {
     prevButtonMillis = currentMillis;
     if (state.alarmRinging) {
-      // 알람 울리는 중이면 즉시 중지
       state.alarmRinging = false;
       digitalWrite(PIN_BUZZER, LOW);
       Serial.println("[BUTTON] 물리 버튼으로 알람 중지됨");
     } else {
-      // 평소에는 시계 전용 <-> 시계/온습도 순환 모드 전환
       state.displayMode = (state.displayMode == 0) ? 1 : 0;
-      cycleStep = 0;
       Serial.print("[BUTTON] 표시 모드 변경: ");
       Serial.println(state.displayMode);
     }
+    renderLcdNow();
   }
 
-  // 5) 0.5초 주기로 7-Segment 디스플레이 갱신
-  if (currentMillis - prevColonMillis >= 500) {
-    prevColonMillis = currentMillis;
-    colonVisible = !colonVisible;
-
-    if (state.displayMode == 1 && cycleStep == 2) {
-      // 온도 표시 (예: 24°C)
-      int tempInt = (int)round(state.temperature);
-      uint8_t tempSegs[] = {
-        display.encodeDigit((tempInt / 10) % 10),
-        display.encodeDigit(tempInt % 10),
-        0x63, // ° 기호
-        0x39  // C 문자
-      };
-      display.setSegments(tempSegs);
-    } else if (state.displayMode == 1 && cycleStep == 3) {
-      // 습도 표시 (예: 45 H)
-      int humInt = (int)round(state.humidity);
-      uint8_t humSegs[] = {
-        display.encodeDigit((humInt / 10) % 10),
-        display.encodeDigit(humInt % 10),
-        0x00,
-        0x76  // H 문자
-      };
-      display.setSegments(humSegs);
-    } else {
-      // 현재 시각 표시
-      int dispHour = currentHour;
-      if (!state.is24Hour) {
-        dispHour = currentHour % 12;
-        if (dispHour == 0) dispHour = 12;
-      }
-      int timeVal = dispHour * 100 + currentMin;
-      uint8_t colonMask = colonVisible ? 0b01000000 : 0x00;
-      display.showNumberDecEx(timeVal, colonMask, true);
-    }
+  // 5) 0.5초 주기로 I2C LCD 화면 갱신
+  if (currentMillis - prevLcdMillis >= 500) {
+    prevLcdMillis = currentMillis;
+    renderLcdNow();
   }
 }
